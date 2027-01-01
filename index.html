@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Sıkıştır</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px 16px;background:#fff;color:#111}
+  input,select,button,a.btn{display:block;width:100%;box-sizing:border-box;margin:12px 0;padding:14px;font-size:16px}
+  button,a.btn{background:#1d4ed8;color:#fff;border:0;border-radius:8px;text-align:center;text-decoration:none}
+  button:disabled{opacity:.5}
+  [hidden]{display:none!important}
+  progress{width:100%}
+</style>
+</head>
+<body>
+<h1>PDF Sıkıştır</h1>
+<p>Dosyan cihazından çıkmaz. Sayfalar resme çevrilir: yazılar artık seçilemez, linkler çalışmaz.</p>
+<input type="file" id="file" accept="application/pdf,.pdf">
+<select id="level">
+  <option value="1.5,0.7">Orta (önerilen)</option>
+  <option value="2,0.8">Kaliteli, daha büyük</option>
+  <option value="1,0.5">En küçük, daha bulanık</option>
+</select>
+<button id="go">Sıkıştır</button>
+<progress id="bar" value="0" max="1" hidden></progress>
+<p id="status" aria-live="polite"></p>
+<a id="download" class="btn" hidden>İndir</a>
+
+<hr>
+<h2>PPTX Küçült</h2>
+<p>Slaytlardaki resimleri küçültür. Orijinal dosyan değişmez.</p>
+<input type="file" id="pfile" accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation">
+<label><input type="checkbox" id="novideo" style="display:inline;width:auto"> Video ve sesleri de boşalt (kopyada oynamazlar)</label>
+<button id="pgo">PPTX küçült</button>
+<p id="pstatus" aria-live="polite"></p>
+<a id="pdownload" class="btn" hidden>Küçük PPTX indir</a>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+const $ = id => document.getElementById(id);
+const mb = n => (n / 1048576).toFixed(1) + ' MB';
+let lastUrl;
+
+$('go').onclick = async () => {
+  const file = $('file').files[0];
+  if (!file) { $('status').textContent = 'Önce bir PDF seç.'; return; }
+
+  const [scale, quality] = $('level').value.split(',').map(Number);
+  const source = URL.createObjectURL(file);
+  $('go').disabled = true;
+  $('download').hidden = true;
+  $('bar').hidden = false;
+  $('bar').value = 0;
+  $('status').textContent = 'Açılıyor...';
+  let task;
+
+  try {
+    task = pdfjsLib.getDocument({ url: source });
+    const pdf = await task.promise;
+    const canvas = document.createElement('canvas');
+    let out;
+
+    for (let i = 1; i <= pdf.numPages; i++) {
+      $('status').textContent = 'Sayfa ' + i + ' / ' + pdf.numPages;
+      const page = await pdf.getPage(i);
+      const base = page.getViewport({ scale: 1 });
+      // Çok büyük sayfalarda tarayıcı çökmesin
+      const safe = Math.min(scale, 4096 / Math.max(base.width, base.height));
+      const view = page.getViewport({ scale: safe });
+      canvas.width = Math.floor(view.width);
+      canvas.height = Math.floor(view.height);
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport: view }).promise;
+
+      const size = [base.width, base.height];
+      const dir = base.width > base.height ? 'l' : 'p';
+      if (!out) out = new jspdf.jsPDF({ unit: 'pt', format: size, orientation: dir });
+      else out.addPage(size, dir);
+      out.addImage(canvas.toDataURL('image/jpeg', quality), 'JPEG', 0, 0, base.width, base.height);
+      page.cleanup();
+      $('bar').value = i / pdf.numPages;
+    }
+
+    const blob = out.output('blob');
+    if (blob.size >= file.size) {
+      $('status').textContent = 'Bu ayarla küçülmedi. "En küçük" seçeneğini dene.';
+      return;
+    }
+    if (lastUrl) URL.revokeObjectURL(lastUrl);
+    lastUrl = URL.createObjectURL(blob);
+    $('download').href = lastUrl;
+    $('download').download = file.name.replace(/\.pdf$/i, '') + ' kucuk.pdf';
+    $('download').hidden = false;
+    $('status').textContent = mb(file.size) + ' → ' + mb(blob.size);
+  } catch (e) {
+    $('status').textContent = 'Olmadı: ' + e.message + ' (dosya bozuk, şifreli ya da cihaz için çok büyük olabilir)';
+  } finally {
+    if (task) await task.destroy();
+    URL.revokeObjectURL(source);
+    $('go').disabled = false;
+    $('bar').hidden = true;
+  }
+};
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.34/dist/zip-full.min.js"></script>
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const mb = n => (n / 1048576).toFixed(1) + ' MB';
+const MAX = 1600;
+let lastUrl;
+
+// Resmi küçültür; saydam değilse JPEG yapar
+async function shrink(blob, isPng) {
+  const img = await createImageBitmap(blob);
+  const k = Math.min(1, MAX / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(img.width * k));
+  c.height = Math.max(1, Math.round(img.height * k));
+  const x = c.getContext('2d');
+  x.drawImage(img, 0, 0, c.width, c.height);
+  img.close();
+  let type = 'image/jpeg';
+  if (isPng) {
+    const d = x.getImageData(0, 0, c.width, c.height).data;
+    for (let i = 3; i < d.length; i += 4) if (d[i] < 255) { type = 'image/png'; break; }
+  }
+  const out = await new Promise(r => c.toBlob(r, type, 0.7));
+  return out && out.size < blob.size ? out : null;
+}
+
+$('pgo').onclick = async () => {
+  const file = $('pfile').files[0];
+  if (!file) { $('pstatus').textContent = 'Önce bir PPTX seç.'; return; }
+  $('pgo').disabled = true;
+  $('pdownload').hidden = true;
+  $('pstatus').textContent = 'Açılıyor...';
+  try {
+    const reader = new zip.ZipReader(new zip.BlobReader(file));
+    const writer = new zip.ZipWriter(new zip.BlobWriter(), { level: 6 });
+    const entries = (await reader.getEntries()).filter(e => !e.directory);
+    const renames = new Map();
+    const names = new Set(entries.map(e => e.filename));
+    const isXml = e => e.filename.endsWith('.rels') || e.filename === '[Content_Types].xml';
+    // Önce diğer dosyalar, sonra bağlantı dosyaları
+    const ordered = [...entries.filter(e => !isXml(e)), ...entries.filter(isXml)];
+    let done = 0;
+    for (const e of ordered) {
+      $('pstatus').textContent = 'İşleniyor ' + (++done) + ' / ' + ordered.length;
+      let name = e.filename;
+      if (isXml(e)) {
+        let text = await e.getData(new zip.TextWriter());
+        if (name.endsWith('.rels')) {
+          for (const [a, b] of renames) text = text.split('/' + a + '"').join('/' + b + '"').split('"' + a + '"').join('"' + b + '"');
+        } else if (renames.size && !/Extension="jpg"/i.test(text)) {
+          text = text.replace('</Types>', '<Default Extension="jpg" ContentType="image/jpeg"/></Types>');
+        }
+        await writer.add(name, new zip.TextReader(text));
+        continue;
+      }
+      let blob = await e.getData(new zip.BlobWriter());
+      const img = name.match(/^ppt\/media\/(.+)\.(png|jpe?g)$/i);
+      if (img) {
+        try {
+          const isPng = img[2].toLowerCase() === 'png';
+          const small = await shrink(blob, isPng);
+          if (small) {
+            if (isPng && small.type === 'image/jpeg') {
+              const newName = 'ppt/media/' + img[1] + '_k.jpg';
+              if (!names.has(newName)) {
+                renames.set(name.slice(4), newName.slice(4));
+                name = newName;
+                blob = small;
+              }
+            } else blob = small;
+          }
+        } catch (_) { /* okunamayan resim olduğu gibi kalır */ }
+      } else if ($('novideo').checked && /^ppt\/media\/.+\.(mp4|m4v|mov|avi|wmv|mp3|m4a|wav|wma)$/i.test(name)) {
+        blob = new Blob([]);
+      }
+      await writer.add(name, new zip.BlobReader(blob));
+    }
+    const result = await writer.close();
+    await reader.close();
+    if (lastUrl) URL.revokeObjectURL(lastUrl);
+    lastUrl = URL.createObjectURL(result);
+    $('pdownload').href = lastUrl;
+    $('pdownload').download = file.name.replace(/\.pptx$/i, '') + ' kucuk.pptx';
+    $('pdownload').hidden = false;
+    $('pstatus').textContent = mb(file.size) + ' → ' + mb(result.size);
+  } catch (err) {
+    $('pstatus').textContent = 'Olmadı: ' + err.message;
+  } finally {
+    $('pgo').disabled = false;
+  }
+};
+})();
+</script>
+</body>
+</html>
